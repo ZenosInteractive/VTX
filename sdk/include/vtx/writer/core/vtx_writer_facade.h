@@ -6,6 +6,7 @@
 #include "schema_sanitizer.h"
 #include "vtx/common/vtx_types.h"
 #include "vtx/common/readers/schema_reader/schema_registry.h"
+#include "vtx/writer/core/chunk_close_mode.h"
 #include "vtx/writer/core/vtx_frame_post_processor.h"
 #include "vtx/writer/core/vtx_writer_result.h"
 
@@ -48,7 +49,8 @@ namespace VTX {
         float default_fps = 60.0f;
         bool is_increasing = true;
         int32_t chunk_max_frames = 1000;
-        size_t chunk_max_bytes = 10 * 1024 * 1024; // 10 MB
+        size_t chunk_max_bytes = 100 * 1024 * 1024;                      // 100 MB
+        ChunkCloseMode chunk_close_mode = ChunkCloseMode::FirstReached; // which limit closes a chunk
         bool use_compression = true;
         std::string schema_json_path = "";
         std::string schema_json_content = "";                      // in-memory schema JSON (wins over schema_json_path)
@@ -75,7 +77,8 @@ namespace VTX {
         float default_fps = 60.0f;
         bool is_increasing = true;
         int32_t chunk_max_frames = 1000;
-        size_t chunk_max_bytes = 10 * 1024 * 1024; // 10 MB
+        size_t chunk_max_bytes = 10 * 1024 * 1024;                      // 10 MB
+        ChunkCloseMode chunk_close_mode = ChunkCloseMode::FirstReached; // which limit closes a chunk
         bool use_compression = true;
         std::string schema_json_path = "";
         std::string schema_json_content = "";                      // in-memory schema JSON (wins over schema_json_path)

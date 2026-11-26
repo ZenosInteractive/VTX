@@ -1,16 +1,19 @@
 // Edge-case tests for VTX::IVtxWriterFacade.
 //
 // Covers boundary conditions that basic_write / roundtrip don't exercise:
-// zero frames, single frame, one-chunk-per-frame, post-Stop API calls, and
-// oversized frames relative to chunk_max_bytes.
+// zero frames, single frame, one-chunk-per-frame, chunk close modes, post-Stop
+// API calls, and oversized frames relative to chunk_max_bytes.
 
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "vtx/writer/core/vtx_writer_facade.h"
+#include "vtx/writer/core/writer.h"
 #include "vtx/reader/core/vtx_reader_facade.h"
 #include "vtx/common/vtx_types.h"
 
@@ -137,6 +140,125 @@ TEST(WriterEdges, ChunkMaxFramesIsOne) {
     for (size_t i = 0; i < seek.size(); ++i) {
         EXPECT_EQ(seek[i].start_frame, static_cast<int32_t>(i));
         EXPECT_EQ(seek[i].end_frame, static_cast<int32_t>(i));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chunk close mode: which limit closes a chunk
+// ---------------------------------------------------------------------------
+
+namespace {
+
+    // Records `frames` trivial frames through a writer made by `factory` and
+    // returns the seek table of the file it wrote.
+    template <typename Factory>
+    std::vector<VTX::ChunkIndexEntry> RecordAndReadSeekTable(const VTX::WriterFacadeConfig& cfg, Factory factory,
+                                                             int frames) {
+        {
+            auto writer = factory(cfg);
+            EXPECT_TRUE(writer);
+            if (!writer)
+                return {};
+            for (int i = 0; i < frames; ++i) {
+                auto frame = MakeTrivialFrame(i);
+                VTX::GameTime::GameTimeRegister t;
+                t.game_time = float(i) / 60.0f;
+                writer->RecordFrame(frame, t);
+            }
+            writer->Stop();
+        }
+        auto ctx = VTX::OpenReplayFile(cfg.output_filepath);
+        EXPECT_TRUE(ctx) << ctx.error;
+        if (!ctx)
+            return {};
+        EXPECT_EQ(ctx.reader->GetTotalFrames(), frames);
+        return ctx.reader->GetSeekTable();
+    }
+
+} // namespace
+
+TEST(WriterChunkCloseMode, DefaultIsFirstReached) {
+    EXPECT_EQ(VTX::WriterFacadeConfig {}.chunk_close_mode, VTX::ChunkCloseMode::FirstReached);
+    EXPECT_EQ(VTX::NetworkWriterFacadeConfig {}.chunk_close_mode, VTX::ChunkCloseMode::FirstReached);
+    EXPECT_EQ(VTX::ChunkingPolicy::ThresholdChunkPolicy {}.mode, VTX::ChunkCloseMode::FirstReached);
+}
+
+TEST(WriterChunkCloseMode, PolicyShouldFlushPerMode) {
+    VTX::ChunkingPolicy::ThresholdChunkPolicy policy;
+    policy.max_frames = 10;
+    policy.max_bytes = 1000;
+
+    // (count, bytes, next) -> frames hit only / bytes hit only / neither / both
+    const auto frames_only = [&] {
+        return policy.ShouldFlush(10, 100, 10);
+    };
+    const auto bytes_only = [&] {
+        return policy.ShouldFlush(3, 995, 10);
+    };
+    const auto neither = [&] {
+        return policy.ShouldFlush(3, 100, 10);
+    };
+    const auto both = [&] {
+        return policy.ShouldFlush(10, 995, 10);
+    };
+
+    policy.mode = VTX::ChunkCloseMode::FirstReached;
+    EXPECT_TRUE(frames_only());
+    EXPECT_TRUE(bytes_only());
+    EXPECT_FALSE(neither());
+    EXPECT_TRUE(both());
+
+    policy.mode = VTX::ChunkCloseMode::FrameCount;
+    EXPECT_TRUE(frames_only());
+    EXPECT_FALSE(bytes_only());
+    EXPECT_FALSE(neither());
+    EXPECT_TRUE(both());
+
+    policy.mode = VTX::ChunkCloseMode::ByteSize;
+    EXPECT_FALSE(frames_only());
+    EXPECT_TRUE(bytes_only());
+    EXPECT_FALSE(neither());
+    EXPECT_TRUE(both());
+}
+
+TEST(WriterChunkCloseMode, FirstReachedClosesOnTinyByteLimit) {
+    // Every frame is bigger than 1 byte, so the byte limit closes each chunk
+    // long before the 5-frame limit does: one chunk per frame.
+    auto cfg = MakeBaseConfig("chunk_mode_first.vtx", "chunk-mode-first", /*chunk_max_frames=*/5,
+                              /*chunk_max_bytes=*/1);
+    const auto seek = RecordAndReadSeekTable(cfg, VTX::CreateFlatBuffersWriterFacade, 20);
+    EXPECT_EQ(seek.size(), 20u);
+}
+
+TEST(WriterChunkCloseMode, FrameCountIgnoresByteLimit) {
+    for (const auto& [name, factory] : {std::pair {"fbs", &VTX::CreateFlatBuffersWriterFacade},
+                                        std::pair {"proto", &VTX::CreateProtobufWriterFacade}}) {
+        SCOPED_TRACE(name);
+        auto cfg = MakeBaseConfig(std::string("chunk_mode_frames_") + name + ".vtx", "chunk-mode-frames",
+                                  /*chunk_max_frames=*/5, /*chunk_max_bytes=*/1);
+        cfg.chunk_close_mode = VTX::ChunkCloseMode::FrameCount;
+        const auto seek = RecordAndReadSeekTable(cfg, factory, 20);
+        ASSERT_EQ(seek.size(), 4u);
+        for (size_t i = 0; i < seek.size(); ++i) {
+            EXPECT_EQ(seek[i].start_frame, static_cast<int32_t>(i * 5));
+            EXPECT_EQ(seek[i].end_frame, static_cast<int32_t>(i * 5 + 4));
+        }
+    }
+}
+
+TEST(WriterChunkCloseMode, ByteSizeIgnoresFrameLimit) {
+    for (const auto& [name, factory] : {std::pair {"fbs", &VTX::CreateFlatBuffersWriterFacade},
+                                        std::pair {"proto", &VTX::CreateProtobufWriterFacade}}) {
+        SCOPED_TRACE(name);
+        // A 1-frame limit would give one chunk per frame; ByteSize ignores it and
+        // the 10 MB limit is never reached, so every frame lands in one chunk.
+        auto cfg = MakeBaseConfig(std::string("chunk_mode_bytes_") + name + ".vtx", "chunk-mode-bytes",
+                                  /*chunk_max_frames=*/1);
+        cfg.chunk_close_mode = VTX::ChunkCloseMode::ByteSize;
+        const auto seek = RecordAndReadSeekTable(cfg, factory, 20);
+        ASSERT_EQ(seek.size(), 1u);
+        EXPECT_EQ(seek.front().start_frame, 0);
+        EXPECT_EQ(seek.front().end_frame, 19);
     }
 }
 

@@ -181,6 +181,21 @@ auto writer = VTX::CreateFlatBuffersWriterFacade(config);
 // or: VTX::CreateProtobufWriterFacade(config);
 ```
 
+`chunk_close_mode` picks which of the two limits closes a chunk (`#include "vtx/writer/core/chunk_close_mode.h"`, pulled in by the facade header). It is on `WriterFacadeConfig`, `NetworkWriterFacadeConfig` and `ThresholdChunkPolicy::mode`:
+
+| `VTX::ChunkCloseMode` | Closes a chunk when |
+|---|---|
+| `FirstReached` (default) | it holds `chunk_max_frames` frames **or** the next frame would bring it to `chunk_max_bytes`, whichever comes first |
+| `FrameCount` | it holds `chunk_max_frames` frames; `chunk_max_bytes` is ignored |
+| `ByteSize` | the next frame would bring it to `chunk_max_bytes`; `chunk_max_frames` is ignored |
+
+```cpp
+config.chunk_close_mode = VTX::ChunkCloseMode::FrameCount;
+config.chunk_max_frames = 600;  // every chunk holds exactly 600 frames (the last one may hold fewer)
+```
+
+A frame is never split: in `ByteSize` mode a single frame larger than `chunk_max_bytes` still gets a chunk of its own.
+
 The schema can be supplied three ways (precedence: **registry > content > path**):
 
 ```cpp

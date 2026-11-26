@@ -8,6 +8,7 @@
 #include "vtx/common/vtx_types.h"
 #include "vtx/common/vtx_types_helpers.h"
 #include "vtx/common/vtx_frame_accessor.h"
+#include "vtx/writer/core/chunk_close_mode.h"
 #include "vtx/writer/core/vtx_frame_mutation_view.h"
 #include "vtx/writer/core/vtx_frame_post_processor.h"
 #include "vtx/writer/core/vtx_writer_result.h"
@@ -20,9 +21,20 @@ namespace VTX {
     namespace ChunkingPolicy {
         struct ThresholdChunkPolicy {
             int32_t max_frames = 1000;
-            size_t max_bytes = 10 * 1024 * 1024;
+            size_t max_bytes = 100 * 1024 * 1024;
+            ChunkCloseMode mode = ChunkCloseMode::FirstReached;
             bool ShouldFlush(size_t current_count, size_t current_bytes, size_t next_frame_size) const {
-                return (current_count >= (size_t)max_frames) || (current_bytes + next_frame_size >= max_bytes);
+                const bool frames_reached = current_count >= (size_t)max_frames;
+                const bool bytes_reached = current_bytes + next_frame_size >= max_bytes;
+                switch (mode) {
+                case ChunkCloseMode::FrameCount:
+                    return frames_reached;
+                case ChunkCloseMode::ByteSize:
+                    return bytes_reached;
+                case ChunkCloseMode::FirstReached:
+                default:
+                    return frames_reached || bytes_reached;
+                }
             }
         };
 

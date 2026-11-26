@@ -134,6 +134,7 @@ namespace VTX {
         internal_cfg.is_increasing = config.is_increasing;
         internal_cfg.chunker_config.max_frames = config.chunk_max_frames;
         internal_cfg.chunker_config.max_bytes = config.chunk_max_bytes;
+        internal_cfg.chunker_config.mode = config.chunk_close_mode;
 
         internal_cfg.sink_config.filename = config.output_filepath;
         internal_cfg.schema_json_path = config.schema_json_path;
@@ -164,6 +165,7 @@ namespace VTX {
         internal_cfg.is_increasing = config.is_increasing;
         internal_cfg.chunker_config.max_frames = config.chunk_max_frames;
         internal_cfg.chunker_config.max_bytes = config.chunk_max_bytes;
+        internal_cfg.chunker_config.mode = config.chunk_close_mode;
 
         internal_cfg.sink_config.filename = config.output_filepath;
         internal_cfg.schema_json_path = config.schema_json_path;
@@ -187,6 +189,7 @@ namespace VTX {
         internal_cfg.is_increasing = config.is_increasing;
         internal_cfg.chunker_config.max_frames = config.chunk_max_frames;
         internal_cfg.chunker_config.max_bytes = config.chunk_max_bytes;
+        internal_cfg.chunker_config.mode = config.chunk_close_mode;
         internal_cfg.schema_json_path = config.schema_json_path;
         internal_cfg.schema_json_content = config.schema_json_content;
         internal_cfg.schema_registry = config.schema_registry;
@@ -211,6 +214,7 @@ namespace VTX {
         internal_cfg.is_increasing = config.is_increasing;
         internal_cfg.chunker_config.max_frames = config.chunk_max_frames;
         internal_cfg.chunker_config.max_bytes = config.chunk_max_bytes;
+        internal_cfg.chunker_config.mode = config.chunk_close_mode;
         internal_cfg.schema_json_path = config.schema_json_path;
         internal_cfg.schema_json_content = config.schema_json_content;
         internal_cfg.schema_registry = config.schema_registry;
