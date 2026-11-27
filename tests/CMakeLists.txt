@@ -72,6 +72,7 @@ add_executable(vtx_tests
 
     writer/test_writer_basic.cpp
     writer/test_writer_edges.cpp
+    writer/test_async_chunk_commit.cpp
     writer/test_roundtrip.cpp
     writer/test_writer_advanced.cpp
     writer/test_write_replay.cpp

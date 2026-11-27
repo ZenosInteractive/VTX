@@ -145,6 +145,8 @@ namespace VTX {
         internal_cfg.sink_config.header_config.replay_uuid = config.replay_uuid;
         internal_cfg.sink_config.b_use_compression = config.use_compression;
         internal_cfg.sink_config.perf_observer = config.perf_observer;
+        internal_cfg.sink_config.async_chunk_commit = config.async_chunk_commit;
+        internal_cfg.sink_config.max_pending_chunks = config.max_pending_chunks;
 
         return std::make_unique<WriterFacadeImpl<SinkType>>(internal_cfg);
     }
@@ -175,6 +177,8 @@ namespace VTX {
 
         internal_cfg.sink_config.b_use_compression = config.use_compression;
         internal_cfg.sink_config.perf_observer = config.perf_observer;
+        internal_cfg.sink_config.async_chunk_commit = config.async_chunk_commit;
+        internal_cfg.sink_config.max_pending_chunks = config.max_pending_chunks;
         return std::make_unique<WriterFacadeImpl<SinkType>>(internal_cfg);
     }
 

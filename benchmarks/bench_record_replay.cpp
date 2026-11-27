@@ -1,6 +1,7 @@
 // VTX SDK -- record-path benchmark over a real replay.
 //
 //   vtx_record_bench <input.vtx> [--frames N] [--record M] [--repeat R] [--out <path>] [--verify]
+//                    [--async] [--pending P]
 //
 // Loads the first N frames of <input.vtx> (default 600) into memory, then records M frames (default N),
 // cycling through the loaded ones, through
@@ -10,8 +11,14 @@
 // final Stop are timed; each frame is copied out of the loaded set before its
 // timer starts, because a live writer is handed a freshly built frame every tick.
 //
-// Reports per-frame record time (mean, p50, p95, p99, max) and frames/second.
-// --verify reopens the written file and checks every frame against the input.
+// Reports per-frame record time (mean, p50, p95, p99, max), frames/second and the
+// chunks written. --verify reopens the written file and checks every frame against the input:
+// buckets by name (a bucket the schema declares and the input frame lacks reads back empty),
+// unique ids, entity counts, and each entity's content hash recomputed on both sides -- an
+// input written by an older SDK may store hashes computed differently -- plus the output's
+// stored hash against its recomputed one.
+// --async commits chunks off the recording thread (async_chunk_commit), with up to
+// --pending P chunks (default 1) compressing / waiting to commit.
 
 #include "vtx_schema.pb.h"
 
@@ -55,28 +62,58 @@ namespace {
         return n;
     }
 
-    bool SameFrame(const VTX::Frame& a, const VTX::Frame& b, std::string& why) {
-        const auto& ab = a.GetBuckets();
-        const auto& bb = b.GetBuckets();
-        if (ab.size() != bb.size()) {
+    bool SameBucket(const VTX::Bucket& a, const VTX::Bucket& b, const std::string& label, std::string& why) {
+        if (a.unique_ids != b.unique_ids) {
+            why = "unique ids of bucket " + label;
+            return false;
+        }
+        if (a.entities.size() != b.entities.size()) {
+            why = "entity count of bucket " + label;
+            return false;
+        }
+        for (size_t e = 0; e < a.entities.size(); ++e) {
+            const uint64_t in_now = VTX::Helpers::CalculateContainerHash(a.entities[e]);
+            const uint64_t out_now = VTX::Helpers::CalculateContainerHash(b.entities[e]);
+            if (in_now != out_now || b.entities[e].content_hash != out_now) {
+                why = "content hash of bucket " + label + " entity " + std::to_string(e) + " (input stored " +
+                      std::to_string(a.entities[e].content_hash) + " recomputed " + std::to_string(in_now) +
+                      "; output stored " + std::to_string(b.entities[e].content_hash) + " recomputed " +
+                      std::to_string(out_now) + ")";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool HasBucketNames(const VTX::Frame& f) {
+        return !f.bucket_map.empty() && f.bucket_map.size() == f.GetBuckets().size();
+    }
+
+    // The writer lays every frame out in the schema's "buckets" order and adds each declared
+    // bucket the frame lacks, empty -- so a capture recorded before that (or by a source that
+    // leaves empty buckets out) reads back with more buckets than it was given. Buckets are
+    // therefore matched by name, a missing one counting as empty; unnamed frames by position.
+    bool SameFrame(const VTX::Frame& in, const VTX::Frame& out, std::string& why) {
+        if (HasBucketNames(in) && HasBucketNames(out)) {
+            for (const auto* frame : {&in, &out}) {
+                for (const auto& [name, index] : frame->bucket_map) {
+                    (void)index;
+                    if (!SameBucket(in.GetBucket(name), out.GetBucket(name), "'" + name + "'", why))
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        const auto& ib = in.GetBuckets();
+        const auto& ob = out.GetBuckets();
+        if (ib.size() != ob.size()) {
             why = "bucket count";
             return false;
         }
-        for (size_t i = 0; i < ab.size(); ++i) {
-            if (ab[i].unique_ids != bb[i].unique_ids) {
-                why = "unique ids of bucket " + std::to_string(i);
+        for (size_t i = 0; i < ib.size(); ++i) {
+            if (!SameBucket(ib[i], ob[i], std::to_string(i), why))
                 return false;
-            }
-            if (ab[i].entities.size() != bb[i].entities.size()) {
-                why = "entity count of bucket " + std::to_string(i);
-                return false;
-            }
-            for (size_t e = 0; e < ab[i].entities.size(); ++e) {
-                if (ab[i].entities[e].content_hash != bb[i].entities[e].content_hash) {
-                    why = "content hash of bucket " + std::to_string(i) + " entity " + std::to_string(e);
-                    return false;
-                }
-            }
         }
         return true;
     }
@@ -85,7 +122,9 @@ namespace {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <input.vtx> [--frames N] [--record M] [--repeat R] [--out <path>] [--verify]\n",
+        std::fprintf(stderr,
+                     "usage: %s <input.vtx> [--frames N] [--record M] [--repeat R] [--out <path>] [--verify] "
+                     "[--async] [--pending P]\n",
                      argv[0]);
         return 2;
     }
@@ -98,6 +137,8 @@ int main(int argc, char** argv) {
     int repeat = 1;
     int record = -1;
     bool verify = false;
+    bool async_commit = false;
+    int pending = 1;
     std::string out = (std::filesystem::temp_directory_path() / "vtx_record_bench_out.vtx").string();
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -111,6 +152,10 @@ int main(int argc, char** argv) {
             out = argv[++i];
         else if (a == "--verify")
             verify = true;
+        else if (a == "--async")
+            async_commit = true;
+        else if (a == "--pending" && i + 1 < argc)
+            pending = std::max(1, std::atoi(argv[++i]));
     }
 
     // --- Load the input -------------------------------------------------------------------------
@@ -145,6 +190,10 @@ int main(int argc, char** argv) {
         entities += EntityCount(f);
     std::printf("input: %zu frames, %.1f entities/frame\n", frames.size(),
                 static_cast<double>(entities) / static_cast<double>(frames.size()));
+    if (async_commit)
+        std::printf("mode:  async chunk commit, up to %d pending chunk(s)\n", pending);
+    else
+        std::printf("mode:  synchronous chunk commit\n");
     const size_t to_record = record > 0 ? static_cast<size_t>(record) : frames.size();
 
     // --- Record ---------------------------------------------------------------------------------
@@ -166,6 +215,8 @@ int main(int argc, char** argv) {
         config.sink_config.enable_recovery_journal = true;
         config.sink_config.journal_pending_frames = false;
         config.sink_config.perf_observer = &sink_perf;
+        config.sink_config.async_chunk_commit = async_commit;
+        config.sink_config.max_pending_chunks = static_cast<uint32_t>(pending);
         config.default_fps = 30.0f;
         config.is_increasing = true;
         config.chunker_config.max_frames = 1000;
@@ -213,6 +264,14 @@ int main(int argc, char** argv) {
                 static_cast<double>(per_frame.size()) / (Ms(total) / 1000.0));
     std::printf("output: %s (%.2f MB)\n", out.c_str(),
                 static_cast<double>(std::filesystem::file_size(out)) / (1024.0 * 1024.0));
+    {
+        VTX::ReaderContext ctx = VTX::OpenReplayFile(out);
+        if (ctx && ctx.WaitUntilReady()) {
+            const size_t chunks = ctx->GetSeekTable().size();
+            std::printf("chunks: %zu (%.1f frames/chunk)\n", chunks,
+                        chunks ? static_cast<double>(to_record) / static_cast<double>(chunks) : 0.0);
+        }
+    }
 
     // --- Verify ---------------------------------------------------------------------------------
     if (verify) {
@@ -233,7 +292,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        std::printf("verify: all %zu frames match (ids, entity counts, content hashes)\n", to_record);
+        std::printf("verify: all %zu frames match (buckets, ids, entity counts, recomputed content hashes)\n",
+                    to_record);
     }
     return 0;
 }

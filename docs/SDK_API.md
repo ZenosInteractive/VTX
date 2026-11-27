@@ -173,7 +173,7 @@ config.schema_json_path = "schema.json";
 config.replay_name      = "My Replay";
 config.replay_uuid      = "550e8400-e29b-41d4-a716-446655440000";
 config.chunk_max_frames = 1000;
-config.chunk_max_bytes  = 10 * 1024 * 1024;  // 10 MB
+config.chunk_max_bytes  = 100 * 1024 * 1024;  // 100 MB (default)
 config.use_compression  = true;
 config.default_fps      = 60.0f;
 
@@ -313,9 +313,27 @@ Durability knobs on the file sink (`ChunkedFileSink::Config`; facade users curre
 | `enable_recovery_journal` | `true` | Maintain the `.recovery` sidecar. Opting out removes any stale sidecar at session start; a crash then leaves an unrecoverable (footerless) file. |
 | `journal_compact_threshold_bytes` | `0` (64 MB) | How many superseded journal bytes accrue before the sidecar is compacted (rewritten via an atomic rename). |
 
+### Committing chunks off the recording thread
+
+By default a chunk is compressed, written and fsync'd inside the `RecordFrame` / `TryRecordFrame` call that closes it. A 100 MB chunk at zstd level 10 takes seconds, and recording waits that long. `async_chunk_commit` moves that work to the sink's own threads:
+
+```cpp
+VTX::WriterFacadeConfig config;              // or ChunkedFileSink::Config
+config.async_chunk_commit = true;
+config.max_pending_chunks = 2;               // default 1
+```
+
+- **What moves:** the chunk is handed off and recording carries on with the next one. Compression, the write and fsync, the seek-table entry and the journal commit run in the background. With FlatBuffers the chunk's serialization moves too: the sink takes the frames, then serializes and frees them on its own thread. With Protobuf each frame is already encoded as it is recorded, so the chunk is only assembled from those bytes before the hand-off, which is cheap.
+- **Same file:** chunks commit one at a time and in order, so the `.vtx` is byte-identical to one written synchronously.
+- **`max_pending_chunks`:** how many chunks can be handed off and not yet committed. Each serializes (FlatBuffers) and compresses on its own thread from the moment it is handed off, so this many do so in parallel. Use more than 1 when filling a chunk takes about as long as compressing it. A chunk closing beyond the limit waits for the oldest one to commit. Memory: up to this many chunks (their frames, then their payloads) on top of the chunk being filled.
+- **`Flush()` vs `Stop()`:** `Flush()` only hands the chunk off; it is no longer on disk when the call returns. `Stop()` waits for every chunk before writing the footer. A writer destroyed without `Stop()` still commits the chunks it handed off, so `RepairReplayFile` recovers them.
+- **Errors:** an exception on a sink thread is rethrown by the writer's next call (`RecordFrame`, `TryRecordFrame`, `Flush`, `Stop`) and by every call after it. Chunks still waiting are dropped, no footer is written, and the `.recovery` journal is left for repair.
+- **Journal:** with `journal_pending_frames` on, a frame's journal record waits only while a chunk's journal commit is being written, not for its compression.
+- **Perf observer:** a chunk's `OnSerialize` (FlatBuffers) / `OnCompress` / `OnDiskWrite` come from the sink's threads, possibly several at once, so the observer must be thread-safe (`FileSinkAtomicPerfObserver` is).
+
 ### Sink performance observer
 
-To see where write time goes, attach a perf observer — it receives per-stage timings synchronously from the writer thread (implementations must be cheap; leave null for a zero-cost no-op):
+To see where write time goes, attach a perf observer — it receives per-stage timings synchronously from the writer thread, or from the sink's threads for chunk commits with `async_chunk_commit` (implementations must be cheap; leave null for a zero-cost no-op):
 
 ```cpp
 VTX::FileSinkAtomicPerfObserver perf;   // default thread-safe collector

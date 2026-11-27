@@ -49,7 +49,7 @@ namespace VTX {
         float default_fps = 60.0f;
         bool is_increasing = true;
         int32_t chunk_max_frames = 1000;
-        size_t chunk_max_bytes = 100 * 1024 * 1024;                      // 100 MB
+        size_t chunk_max_bytes = 100 * 1024 * 1024;                     // 100 MB
         ChunkCloseMode chunk_close_mode = ChunkCloseMode::FirstReached; // which limit closes a chunk
         bool use_compression = true;
         std::string schema_json_path = "";
@@ -58,6 +58,11 @@ namespace VTX {
         bool retain_finalized_snapshot = false;
         bool create_output_dirs = true;
         IFileSinkPerfObserver* perf_observer = nullptr; ///< optional file-sink timings; null = no-op.
+        /// Compress and write each closed chunk off the recording thread (ChunkedFileSink::Config::
+        /// async_chunk_commit): same file bytes; Flush() no longer waits for the chunk to reach disk,
+        /// Stop() does; a write error is thrown by the next RecordFrame / TryRecordFrame / Stop.
+        bool async_chunk_commit = false;
+        uint32_t max_pending_chunks = 1; ///< with async_chunk_commit: chunks compressing / waiting to commit.
     };
 
     enum class SerializationFormat : uint8_t {
@@ -77,7 +82,7 @@ namespace VTX {
         float default_fps = 60.0f;
         bool is_increasing = true;
         int32_t chunk_max_frames = 1000;
-        size_t chunk_max_bytes = 10 * 1024 * 1024;                      // 10 MB
+        size_t chunk_max_bytes = 100 * 1024 * 1024;                     // 100 MB
         ChunkCloseMode chunk_close_mode = ChunkCloseMode::FirstReached; // which limit closes a chunk
         bool use_compression = true;
         std::string schema_json_path = "";

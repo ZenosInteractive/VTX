@@ -223,10 +223,12 @@ TEST(WriterChunkCloseMode, PolicyShouldFlushPerMode) {
 
 TEST(WriterChunkCloseMode, FirstReachedClosesOnTinyByteLimit) {
     // Every frame is bigger than 1 byte, so the byte limit closes each chunk
-    // long before the 5-frame limit does: one chunk per frame.
+    // long before the 5-frame limit does: one chunk per frame. Protobuf only: a
+    // FlatBuffers writer serializes at flush time and reports every frame as 0
+    // bytes, so its byte limit never fires.
     auto cfg = MakeBaseConfig("chunk_mode_first.vtx", "chunk-mode-first", /*chunk_max_frames=*/5,
                               /*chunk_max_bytes=*/1);
-    const auto seek = RecordAndReadSeekTable(cfg, VTX::CreateFlatBuffersWriterFacade, 20);
+    const auto seek = RecordAndReadSeekTable(cfg, VTX::CreateProtobufWriterFacade, 20);
     EXPECT_EQ(seek.size(), 20u);
 }
 
