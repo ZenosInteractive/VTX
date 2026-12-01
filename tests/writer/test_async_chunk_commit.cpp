@@ -3,7 +3,8 @@
 //
 // Covers: the file is byte-identical to a synchronous one; recording carries on while
 // a chunk commits and waits only once max_pending_chunks are in flight; a FlatBuffers
-// chunk serializes on a sink thread, a Protobuf one is assembled before the hand-off; a commit error
+// chunk serializes and a Protobuf one is assembled on a sink thread, and the Protobuf
+// frames' buffers come back to the writer afterwards; a commit error
 // surfaces on a later call and leaves a repairable file; a writer dropped without
 // Stop() still commits the chunks it handed off; the facade passes the option through.
 //
@@ -293,9 +294,9 @@ TEST(AsyncChunkCommit, FlatBuffersChunksSerializeOffTheRecordingThread) {
     EXPECT_EQ(seen.on_owner.load(), 2) << "only the header and the footer serialize on the recording thread";
 }
 
-TEST(AsyncChunkCommit, ProtobufChunksAssembleOnTheRecordingThread) {
-    // The direct path's frames are already serialized; the writer reuses their buffers, so
-    // the chunk is assembled before the hand-off.
+TEST(AsyncChunkCommit, ProtobufChunksAssembleOffTheRecordingThread) {
+    // The direct path's frames are already serialized; the sink takes their buffers
+    // (TakeSerializedChunk), so assembling the chunk moves off the recording thread too.
     SerializeThreads seen;
     {
         auto w = MakeWriter<VTX::ProtobufVtxPolicy>(VtxTest::OutputPath("async_serialize_pb.vtx"), 4,
@@ -304,9 +305,54 @@ TEST(AsyncChunkCommit, ProtobufChunksAssembleOnTheRecordingThread) {
         ASSERT_FALSE(::testing::Test::HasFatalFailure());
         w->Stop();
     }
-    EXPECT_EQ(seen.off_owner.load(), 0);
-    EXPECT_EQ(seen.on_owner.load(), 5); // header, 3 chunks, footer
+    EXPECT_EQ(seen.off_owner.load(), 3) << "every chunk is assembled on a sink thread";
+    EXPECT_EQ(seen.on_owner.load(), 2) << "only the header and the footer serialize on the recording thread";
 }
+
+// TakeSerializedChunk hands a chunk's frame buffers back once the chunk is assembled -- emptied,
+// capacity kept -- so the writer keeps encoding into reused buffers; with async commit off they
+// are back by the time the call returns.
+class TakenBuffers : public ::testing::TestWithParam<bool> {};
+
+TEST_P(TakenBuffers, ComeBackEmptyWithTheirCapacity) {
+    const bool async = GetParam();
+    using Sink = VTX::ChunkedFileSink<VTX::ProtobufVtxPolicy>;
+    Sink::Config cfg;
+    cfg.filename = VtxTest::OutputPath(async ? "taken_buffers_async.vtx" : "taken_buffers_sync.vtx");
+    cfg.durable_writes = false;
+    cfg.enable_recovery_journal = false;
+    cfg.async_chunk_commit = async;
+    Sink sink(cfg);
+
+    constexpr size_t kFrames = 5;
+    constexpr size_t kBytes = 64 * 1024;
+    std::vector<std::string> frames(kFrames, std::string(kBytes, 'x'));
+    sink.TakeSerializedChunk(std::move(frames), {}, 0, static_cast<int32_t>(kFrames));
+    EXPECT_TRUE(frames.empty()) << "the caller's vector is handed over";
+
+    std::vector<std::string> back;
+    if (!async)
+        sink.ReclaimFrameBuffers(back);
+    for (const auto deadline = std::chrono::steady_clock::now() + 10s;
+         back.size() < kFrames && std::chrono::steady_clock::now() < deadline;) {
+        sink.ReclaimFrameBuffers(back);
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(back.size(), kFrames);
+    for (const auto& buffer : back) {
+        EXPECT_TRUE(buffer.empty());
+        EXPECT_GE(buffer.capacity(), kBytes);
+    }
+
+    std::vector<std::string> again;
+    sink.ReclaimFrameBuffers(again);
+    EXPECT_TRUE(again.empty()) << "each buffer comes back once";
+
+    EXPECT_NO_THROW(sink.Close(VTX::SessionFooter {}));
+}
+
+INSTANTIATE_TEST_SUITE_P(AsyncCommit, TakenBuffers, ::testing::Values(false, true),
+                         [](const ::testing::TestParamInfo<bool>& p) { return p.param ? "Async" : "Sync"; });
 
 // ---------------------------------------------------------------------------
 // A commit error surfaces on a later call

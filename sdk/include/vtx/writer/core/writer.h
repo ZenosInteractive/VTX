@@ -203,7 +203,14 @@ namespace VTX {
 
             int32_t start_frame = total_frames_ - static_cast<int32_t>(PendingFrameCount());
             auto time_chunk = timer_.GetLastChunkCreatedUtc();
-            if constexpr (kEncodesDirect) {
+            if constexpr (kSinkTakesFrames) {
+                // The sink takes the chunk's buffers (and may assemble it on its own thread); they
+                // come back through ReclaimFrameBuffers once it is assembled.
+                const size_t frame_count = pending_bytes_.size();
+                sink_.TakeSerializedChunk(std::move(pending_bytes_), time_chunk, start_frame, total_frames_);
+                pending_bytes_.clear();
+                pending_bytes_.reserve(frame_count);
+            } else if constexpr (kEncodesDirect) {
                 sink_.SaveSerializedChunk(pending_bytes_, time_chunk, start_frame, total_frames_);
                 // The chunk is written; its buffers hold the next chunk's frames.
                 for (auto& bytes : pending_bytes_)
@@ -380,6 +387,16 @@ namespace VTX {
                 sink.SaveSerializedChunk(frames, times, start, total);
             };
 
+        // The direct path with a sink that takes a chunk's frame buffers (TakeSerializedChunk) and hands
+        // them back once it is assembled (ReclaimFrameBuffers), instead of borrowing them for the call.
+        static constexpr bool kSinkTakesFrames =
+            kEncodesDirect &&
+            requires(SinkPolicy & sink, std::vector<std::string>&& frames, std::vector<std::string>& buffers,
+                     const std::vector<int64_t>& times, int32_t start, int32_t total) {
+                sink.TakeSerializedChunk(std::move(frames), times, start, total);
+                sink.ReclaimFrameBuffers(buffers);
+            };
+
         struct NoEncoder {};
         using Encoder = std::conditional_t<kEncodesDirect, typename DirectEncoderOf<Serializer>::type, NoEncoder>;
 
@@ -391,6 +408,10 @@ namespace VTX {
         }
 
         std::string TakeByteBuffer() {
+            if constexpr (kSinkTakesFrames) {
+                if (byte_buffers_.empty())
+                    sink_.ReclaimFrameBuffers(byte_buffers_);
+            }
             if (byte_buffers_.empty())
                 return {};
             std::string buffer = std::move(byte_buffers_.back());

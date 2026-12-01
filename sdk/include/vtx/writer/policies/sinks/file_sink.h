@@ -93,10 +93,11 @@ namespace VTX {
             /// Commit chunks off the recording thread. A closed chunk is handed off: its serialization
             /// (SaveChunk: the sink takes the frames and destroys them there too), compression,
             /// write, fsync, seek-table entry and journal commit run on the sink's own threads while
-            /// recording carries on. A chunk of frames the writer already serialized
-            /// (SaveSerializedChunk, the Protobuf direct path) is still assembled on the calling
-            /// thread, since the writer reuses their buffers. Chunks commit one at a time and in
-            /// order, so the file is byte-identical to one written with this off.
+            /// recording carries on. So does the assembly of a chunk of frames the writer already
+            /// serialized (TakeSerializedChunk, the Protobuf direct path), whose buffers go back to
+            /// the writer afterwards; SaveSerializedChunk, which only borrows them, still assembles
+            /// on the calling thread. Chunks commit one at a time and in order, so the file is
+            /// byte-identical to one written with this off.
             /// - Close() waits for every handed-off chunk. A flush (ReplayWriter::Flush, the facade's
             ///   Flush) only hands the chunk off: it is no longer on disk when the call returns.
             /// - An exception on a sink thread is rethrown by the sink's next call (the next frame's
@@ -210,6 +211,46 @@ namespace VTX {
             NotifySerialize(serialize_start);
             SubmitChunk([payload = std::move(payload)](int32_t) mutable { return std::move(payload); }, start_frame,
                         total_frames);
+        }
+
+        /// @brief SaveSerializedChunk that takes the frames' buffers: the chunk is assembled
+        ///        where it is compressed -- on a sink thread with async_chunk_commit, so the caller
+        ///        only hands the vector over. Once the chunk is assembled its buffers, emptied with
+        ///        their capacity kept, wait in the sink for ReclaimFrameBuffers. Same file either way.
+        void TakeSerializedChunk(std::vector<std::string>&& frames, const std::vector<int64_t>& /*created_utc*/,
+                                 int32_t start_frame, int32_t total_frames)
+            requires requires(const std::vector<std::string>& serialized, int32_t index, bool compressed) {
+                         SerializerPolicy::SerializeChunkFromFrames(serialized, index, compressed);
+                     }
+        {
+            if (frames.empty())
+                return;
+            ThrowIfCommitFailed();
+
+            auto make_payload = [this, owned = std::move(frames)](int32_t chunk_index) mutable {
+                const auto serialize_start = std::chrono::steady_clock::now();
+                std::string payload =
+                    SerializerPolicy::SerializeChunkFromFrames(owned, chunk_index, config_.b_use_compression);
+                NotifySerialize(serialize_start);
+                ReturnFrameBuffers(owned);
+                return payload;
+            };
+            frames.clear();
+            SubmitChunk(std::move(make_payload), start_frame, total_frames);
+        }
+
+        /// @brief Moves into @p out the buffers of chunks TakeSerializedChunk has assembled since
+        ///        the last call (empty strings, capacity kept), so the writer encodes its next
+        ///        frames into them instead of allocating. Callable from the recording thread at
+        ///        any time; leaves @p out as it was when none are back yet.
+        void ReclaimFrameBuffers(std::vector<std::string>& out) {
+            std::lock_guard<std::mutex> lock(buffer_mutex_);
+            if (out.empty())
+                out.swap(returned_buffers_);
+            else
+                for (auto& buffer : returned_buffers_)
+                    out.push_back(std::move(buffer));
+            returned_buffers_.clear();
         }
 
         // Journal a single recorded frame BEFORE it is flushed as part of a chunk, so
@@ -372,6 +413,19 @@ namespace VTX {
             committer_.join();
         }
 
+        // An assembled chunk's frame buffers, kept for ReclaimFrameBuffers.
+        void ReturnFrameBuffers(std::vector<std::string>& buffers) {
+            for (auto& buffer : buffers)
+                buffer.clear();
+            std::lock_guard<std::mutex> lock(buffer_mutex_);
+            if (returned_buffers_.empty())
+                returned_buffers_.swap(buffers);
+            else
+                for (auto& buffer : buffers)
+                    returned_buffers_.push_back(std::move(buffer));
+            buffers.clear();
+        }
+
         void ThrowIfCommitFailed() const {
             if (commit_failed_.load(std::memory_order_acquire))
                 std::rethrow_exception(commit_error_);
@@ -484,5 +538,10 @@ namespace VTX {
         std::atomic<bool> commit_failed_ {false};
         std::exception_ptr commit_error_; // set once, before commit_failed_
         std::thread committer_;           // started by the first async chunk; joined by Close / the destructor
+
+        // TakeSerializedChunk: buffers of assembled chunks, filled on whichever thread assembled
+        // them and drained by the recording thread (ReclaimFrameBuffers).
+        std::mutex buffer_mutex_;
+        std::vector<std::string> returned_buffers_;
     };
 }; // namespace VTX
